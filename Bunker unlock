@@ -1,15 +1,12 @@
--- Fight in a Town: Bunker Code Helper v14
--- Delta (mobile) + JJSploit (PC).
--- Авточтение цифр с бумажек + автопозиции из UI игры + перебор стрелками.
+-- Fight in a Town: Bunker Code Helper v15
+-- PC (JJSploit) + Mobile (Delta). Оптимизировано: без лагов.
 
 local Players = game:GetService("Players")
 local CollectionService = game:GetService("CollectionService")
-local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
 local UserInputService = game:GetService("UserInputService")
 
 local lp = Players.LocalPlayer
-local camera = Workspace.CurrentCamera
 
 -- ================= DRAGGABLE =================
 local function makeDraggable(frame, dragArea)
@@ -52,19 +49,17 @@ end
 local CFG = {
     paperColor = Color3.fromRGB(255, 215, 0),
     cashColor = Color3.fromRGB(80, 220, 120),
-    updateRate = 3,
-    uiScanInterval = 20,
+    loopWait = 0.2,
+    uiScanWait = 1.5,
     autoSwitchDelay = 1.2,
 }
 
-local MY_GUI_NAME = "VaultCodeHelperV14"
+local MY_GUI_NAME = "VaultCodeHelperV15"
 
 local paperESP = {}
 local cashESP = {}
 local vaultDoor = nil
 local vaultPapersFolder = nil
-local tick = 0
-local uiTick = 0
 
 local paperData = {
     [1] = { digit = nil, texId = nil, part = nil, manual = false },
@@ -78,6 +73,8 @@ local codePositionsManual = { nil, nil, nil, nil }
 
 local uiFound = false
 local uiStatusText = "поиск UI..."
+local cachedCodeSingle = nil
+local cachedCodeSlots = nil
 
 local textureMap = {}
 local combinations = {}
@@ -85,11 +82,19 @@ local combIndex = 1
 local lastPaperMask = 0
 local roundInitialized = false
 local lastCollectedSlot = nil
-local lastCollectedDigit = nil
+
+local needsRecalc = true
+local uiNeedsScan = true
 local autoSwitch = false
 local lastAutoSwitch = os.clock()
 
 -- ===== Utils =====
+local function setText(lbl, text)
+    if lbl and lbl.Text ~= text then
+        lbl.Text = text
+    end
+end
+
 local function bitmaskHas(mask, n)
     if type(mask) ~= "number" or type(n) ~= "number" then return false end
     if n < 1 then return false end
@@ -162,32 +167,39 @@ end
 local function attachPaper(part)
     if paperESP[part] then return end
     local bb, lbl = makeBB(part, 2.2, CFG.paperColor)
-    paperESP[part] = { bb = bb, lbl = lbl }
+    paperESP[part] = { bb = bb, lbl = lbl, cachedDigit = nil, cachedSlot = nil, lastText = "" }
+    uiNeedsScan = true
 end
 
 local function removePaper(part)
-    if paperESP[part] then
-        paperESP[part].bb:Destroy()
+    local data = paperESP[part]
+    if data then
+        if data.cachedSlot and data.cachedDigit then
+            lastCollectedSlot = data.cachedSlot
+        end
+        data.bb:Destroy()
         paperESP[part] = nil
     end
+    uiNeedsScan = true
 end
 
 local function attachCash(part)
     if cashESP[part] then return end
     local bb, lbl = makeBB(part, 2.0, CFG.cashColor)
-    cashESP[part] = { bb = bb, lbl = lbl }
+    cashESP[part] = { bb = bb, lbl = lbl, lastText = "" }
 end
 
 local function removeCash(part)
-    if cashESP[part] then
-        cashESP[part].bb:Destroy()
+    local data = cashESP[part]
+    if data then
+        data.bb:Destroy()
         cashESP[part] = nil
     end
 end
 
 local function findVault()
     local function scan(inst, depth)
-        if depth > 8 then return nil end
+        if depth > 6 then return nil end
         for _, c in inst:GetChildren() do
             if c:IsA("Model") and c:GetAttribute("VaultOpen") ~= nil and c:GetAttribute("VaultAt") ~= nil then
                 return c
@@ -209,8 +221,8 @@ end
 -- ===== Paper reading =====
 local function getPaperSlot(part)
     for _, attr in ipairs({"Paper", "Slot", "Order", "Index"}) do
-        local ok, val = pcall(function() return part:GetAttribute(attr) end)
-        if ok and type(val) == "number" and val >= 1 and val <= 4 then
+        local val = part:GetAttribute(attr)
+        if type(val) == "number" and val >= 1 and val <= 4 then
             return val
         end
     end
@@ -224,9 +236,10 @@ end
 
 local function extractDigitInfo(part)
     local foundTex = nil
-    for _, attr in ipairs({"Code", "Digit", "Number", "Value", "Secret", "Password", "VaultCode", "PaperCode"}) do
-        local ok, val = pcall(function() return part:GetAttribute(attr) end)
-        if ok and val ~= nil then
+    local attrList = {"Code", "Digit", "Number", "Value", "Secret", "Password", "VaultCode", "PaperCode"}
+    for _, attr in ipairs(attrList) do
+        local val = part:GetAttribute(attr)
+        if val ~= nil then
             local d = tryDigit(val)
             if d then return d, nil, "attr:" .. attr end
         end
@@ -270,7 +283,7 @@ local function extractDigitInfo(part)
     return nil, foundTex, foundTex and "unmappedTexture" or "not_found"
 end
 
--- ===== Game Code UI parsing =====
+-- ===== Game UI Code parsing (легковесный) =====
 local function hasCodeMarker(text)
     if type(text) ~= "string" then return false end
     local markers = {
@@ -323,13 +336,11 @@ local function isSlotCharText(t)
     return false
 end
 
-local function scanGuiForCode(guiRoot)
-    local foundSlots = nil
-    local markerY = nil
-    local markerX = nil
+local function scanGuiOnce(guiRoot)
     local markerObj = nil
+    local markerX, markerY = nil, nil
+    local foundSlots = nil
 
-    -- 1) ищем маркер и одиночный текст с цифрами/прочерками
     for _, obj in ipairs(guiRoot:GetDescendants()) do
         if obj:IsA("TextLabel") and obj.Visible then
             local text = obj.Text or ""
@@ -340,142 +351,130 @@ local function scanGuiForCode(guiRoot)
                 local slots = parseSlotsFromText(text)
                 if slots then
                     if #slots == 4 then
-                        return slots, true
-                    elseif #slots > 0 then
+                        return "single", obj, slots
+                    elseif not foundSlots then
                         foundSlots = slots
                     end
                 end
-            end
-        end
-    end
-
-    -- 2) если есть 4 символа подряд вида __6_ в любом TextLabel
-    for _, obj in ipairs(guiRoot:GetDescendants()) do
-        if obj:IsA("TextLabel") and obj.Visible then
-            local t = (obj.Text or ""):gsub("%s", "")
-            if #t == 4 and isSlotCharText(t:sub(1,1)) and isSlotCharText(t:sub(2,2))
-            and isSlotCharText(t:sub(3,3)) and isSlotCharText(t:sub(4,4)) then
-                local slots = {}
-                for i = 1, 4 do
-                    local c = t:sub(i, i)
-                    slots[i] = c:match("%d") and c or "_"
+            else
+                local t = text:gsub("%s", "")
+                if #t == 4 and isSlotCharText(t:sub(1,1)) and isSlotCharText(t:sub(2,2))
+                and isSlotCharText(t:sub(3,3)) and isSlotCharText(t:sub(4,4)) then
+                    return "single", obj, nil
                 end
-                return slots, true
             end
         end
     end
 
-    -- 3) если маркер найден, ищем 4 отдельных элемента рядом
-    if markerObj and markerY and markerX then
+    if markerObj and markerX and markerY then
         local candidates = {}
         for _, obj in ipairs(guiRoot:GetDescendants()) do
-            if (obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox")) and obj.Visible then
-                if obj ~= markerObj then
-                    local txt = (obj.Text or ""):gsub("%s", "")
-                    if #txt == 1 and isSlotCharText(txt) then
-                        local ax = obj.AbsolutePosition.X
-                        local ay = obj.AbsolutePosition.Y
-                        local dy = math.abs(ay - markerY)
-                        if dy <= 60 and ax >= markerX - 20 then
-                            table.insert(candidates, obj)
-                        end
+            if (obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox")) and obj.Visible and obj ~= markerObj then
+                local txt = (obj.Text or ""):gsub("%s", "")
+                if #txt == 1 and isSlotCharText(txt) then
+                    local dy = math.abs(obj.AbsolutePosition.Y - markerY)
+                    if dy <= 60 and obj.AbsolutePosition.X >= markerX - 20 then
+                        table.insert(candidates, obj)
                     end
                 end
             end
         end
         if #candidates >= 4 then
             table.sort(candidates, function(a, b) return a.AbsolutePosition.X < b.AbsolutePosition.X end)
-            local slots = {}
-            for i = 1, 4 do
-                local c = (candidates[i].Text or ""):gsub("%s", "")
-                slots[i] = c:match("%d") and c or "_"
-            end
-            return slots, true
+            return "multi", { candidates[1], candidates[2], candidates[3], candidates[4] }, nil
         end
     end
 
-    -- 4) частично нашли слоты (например, "КОД: 9")
-    if foundSlots then
-        return foundSlots, false
-    end
-    return nil, false
+    return nil, nil, foundSlots
 end
 
-local function applySlotsToPositions(slots, exact)
-    if not slots then return false end
-    if exact and #slots == 4 then
-        for i = 1, 4 do
-            local c = slots[i]
-            if c and c:match("%d") then
-                codePositions[i] = tonumber(c)
-            else
-                codePositions[i] = nil
-            end
-        end
-        return true
-    end
-
-    -- Если слотов меньше 4 (например "КОД: 9"), пробуем привязать к последней собранной бумажке
-    if #slots == 1 and slots[1]:match("%d") and lastCollectedSlot then
-        codePositions[lastCollectedSlot] = tonumber(slots[1])
-        return true
-    end
-
-    return false
-end
-
-local function scanAllGameCodeUI()
+local function scanGameCodeUI()
     local playerGui = lp:FindFirstChild("PlayerGui")
-    if playerGui then
-        for _, gui in ipairs(playerGui:GetChildren()) do
-            if gui:IsA("ScreenGui") and gui.Name ~= MY_GUI_NAME then
-                local slots, exact = scanGuiForCode(gui)
-                if slots then
-                    if applySlotsToPositions(slots, exact) then
-                        uiFound = true
-                        uiStatusText = exact and "найден (авто)" or "найден (частично)"
-                        return true
-                    end
-                end
+    if not playerGui then return end
+
+    for _, gui in ipairs(playerGui:GetChildren()) do
+        if gui:IsA("ScreenGui") and gui.Name ~= MY_GUI_NAME then
+            local kind, objs, partialSlots = scanGuiOnce(gui)
+            if kind == "single" and objs then
+                cachedCodeSingle = objs
+                cachedCodeSlots = nil
+                uiFound = true
+                uiStatusText = "найден (авто)"
+                return
+            elseif kind == "multi" and objs then
+                cachedCodeSlots = objs
+                cachedCodeSingle = nil
+                uiFound = true
+                uiStatusText = "найден (авто 4)"
+                return
+            elseif partialSlots and #partialSlots == 1 and partialSlots[1]:match("%d") and lastCollectedSlot then
+                codePositions[lastCollectedSlot] = tonumber(partialSlots[1])
+                needsRecalc = true
+                uiStatusText = "найден (частично)"
             end
         end
     end
 
-    -- На случай, если UI кода висит в Workspace (BillboardGui/SurfaceGui)
-    local char = lp.Character
-    local roots = {Workspace}
-    if char then table.insert(roots, char) end
-    for _, root in ipairs(roots) do
-        for _, obj in ipairs(root:GetDescendants()) do
-            if obj:IsA("BillboardGui") or obj:IsA("SurfaceGui") then
-                local slots, exact = scanGuiForCode(obj)
-                if slots then
-                    if applySlotsToPositions(slots, exact) then
-                        uiFound = true
-                        uiStatusText = exact and "найден (авто 3D)" or "найден (частично 3D)"
-                        return true
-                    end
+    uiFound = false
+    cachedCodeSingle = nil
+    cachedCodeSlots = nil
+    uiStatusText = "не найден (ручной ввод)"
+end
+
+local function readCachedCodeUI()
+    if not uiFound then return end
+
+    if cachedCodeSingle and cachedCodeSingle.Parent and cachedCodeSingle.Visible then
+        local text = cachedCodeSingle.Text or ""
+        local slots = parseSlotsFromText(text)
+        if not slots then
+            local t = text:gsub("%s", "")
+            if #t == 4 then
+                slots = {}
+                for i = 1, 4 do
+                    local c = t:sub(i, i)
+                    slots[i] = c:match("%d") and c or "_"
+                end
+            end
+        end
+        if slots and #slots == 4 then
+            for i = 1, 4 do
+                local c = slots[i]
+                local newVal = c:match("%d") and tonumber(c) or nil
+                if codePositions[i] ~= newVal then
+                    codePositions[i] = newVal
+                    needsRecalc = true
+                end
+            end
+        elseif slots and #slots == 1 and slots[1]:match("%d") and lastCollectedSlot then
+            local newVal = tonumber(slots[1])
+            if codePositions[lastCollectedSlot] ~= newVal then
+                codePositions[lastCollectedSlot] = newVal
+                needsRecalc = true
+            end
+        end
+        return
+    end
+
+    if cachedCodeSlots then
+        for i = 1, 4 do
+            local obj = cachedCodeSlots[i]
+            if obj and obj.Parent and obj.Visible then
+                local t = (obj.Text or ""):gsub("%s", "")
+                local newVal = (#t == 1 and t:match("%d")) and tonumber(t) or nil
+                if codePositions[i] ~= newVal then
+                    codePositions[i] = newVal
+                    needsRecalc = true
                 end
             end
         end
     end
-
-    return false
 end
 
 -- ===== Create GUI =====
 for _, p in CollectionService:GetTagged("VaultPaper") do attachPaper(p) end
 CollectionService:GetInstanceAddedSignal("VaultPaper"):Connect(attachPaper)
-CollectionService:GetInstanceRemovedSignal("VaultPaper"):Connect(function(part)
-    -- при сборе бумажки сразу обновляем
-    local slot = paperData and getPaperSlot and getPaperSlot(part)
-    if slot and paperData[slot].digit then
-        lastCollectedSlot = slot
-        lastCollectedDigit = paperData[slot].digit
-    end
-    removePaper(part)
-    scanAllGameCodeUI()
-end)
+CollectionService:GetInstanceRemovedSignal("VaultPaper"):Connect(removePaper)
 
 for _, p in CollectionService:GetTagged("VaultCash") do attachCash(p) end
 CollectionService:GetInstanceAddedSignal("VaultCash"):Connect(attachCash)
@@ -506,7 +505,7 @@ local title = Instance.new("TextLabel", titleBar)
 title.Size = UDim2.new(1, -40, 1, 0)
 title.Position = UDim2.fromOffset(10, 0)
 title.BackgroundTransparency = 1
-title.Text = "Bunker Code Helper v14"
+title.Text = "Bunker Code Helper v15"
 title.TextColor3 = Color3.fromRGB(180, 200, 255)
 title.Font = Enum.Font.GothamBold
 title.TextSize = 15
@@ -659,6 +658,7 @@ for i = 1, 4 do
             if paperData[i].texId then
                 textureMap[paperData[i].texId] = num
             end
+            needsRecalc = true
         else
             tb.Text = paperData[i].digit and tostring(paperData[i].digit) or ""
         end
@@ -676,6 +676,7 @@ for i = 1, 4 do
         if num and num >= 0 and num <= 9 then
             posBoxes[i].Text = tostring(num)
             codePositionsManual[i] = num
+            needsRecalc = true
         else
             posBoxes[i].Text = codePositionsManual[i] and tostring(codePositionsManual[i]) or ""
         end
@@ -814,8 +815,8 @@ local function recalcCombinations()
         for i = 1, 4 do
             parts[i] = digits[i] and tostring(digits[i]) or "_"
         end
-        combLabel.Text = table.concat(parts, " ")
-        counterLabel.Text = string.format("Ждём цифры %d/4", haveCount)
+        setText(combLabel, table.concat(parts, " "))
+        setText(counterLabel, string.format("Ждём цифры %d/4", haveCount))
         return
     end
 
@@ -857,17 +858,16 @@ local function recalcCombinations()
         local code = tostring(fixed[1]) .. tostring(fixed[2]) .. tostring(fixed[3]) .. tostring(fixed[4])
         combinations = { code }
         combIndex = 1
-        combLabel.Text = code
-        counterLabel.Text = "1 / 1 (код готов)"
+        setText(combLabel, code)
+        setText(counterLabel, "1 / 1 (код готов)")
         return
     end
 
     if #freeDigits < #freeIdx then
-        -- fallback: просто все перестановки 4 цифр
         combinations = generatePermutations(digits)
         combIndex = math.clamp(combIndex, 1, #combinations)
-        combLabel.Text = combinations[combIndex] or "—"
-        counterLabel.Text = string.format("%d / %d", combIndex, #combinations)
+        setText(combLabel, combinations[combIndex] or "—")
+        setText(counterLabel, string.format("%d / %d", combIndex, #combinations))
         return
     end
 
@@ -885,25 +885,21 @@ local function recalcCombinations()
         table.insert(combinations, table.concat(comb, ""))
     end
     combIndex = math.clamp(combIndex, 1, #combinations)
-    combLabel.Text = combinations[combIndex] or "—"
-    counterLabel.Text = string.format("%d / %d", combIndex, #combinations)
+    setText(combLabel, combinations[combIndex] or "—")
+    setText(counterLabel, string.format("%d / %d", combIndex, #combinations))
 end
 
-prevBtn.MouseButton1Click:Connect(function()
+local function cycleCombination(step)
     if #combinations == 0 then return end
-    combIndex = combIndex - 1
+    combIndex = combIndex + step
     if combIndex < 1 then combIndex = #combinations end
-    combLabel.Text = combinations[combIndex]
-    counterLabel.Text = string.format("%d / %d", combIndex, #combinations)
-end)
-
-nextBtn.MouseButton1Click:Connect(function()
-    if #combinations == 0 then return end
-    combIndex = combIndex + 1
     if combIndex > #combinations then combIndex = 1 end
-    combLabel.Text = combinations[combIndex]
-    counterLabel.Text = string.format("%d / %d", combIndex, #combinations)
-end)
+    setText(combLabel, combinations[combIndex])
+    setText(counterLabel, string.format("%d / %d", combIndex, #combinations))
+end
+
+prevBtn.MouseButton1Click:Connect(function() cycleCombination(-1) end)
+nextBtn.MouseButton1Click:Connect(function() cycleCombination(1) end)
 
 autoBtn.MouseButton1Click:Connect(function()
     autoSwitch = not autoSwitch
@@ -926,150 +922,195 @@ local function resetRoundData()
     combinations = {}
     combIndex = 1
     lastCollectedSlot = nil
-    lastCollectedDigit = nil
+    needsRecalc = true
+    uiNeedsScan = true
 end
 
--- ===== Main loop =====
-RunService.RenderStepped:Connect(function()
-    tick += 1
-    if tick < CFG.updateRate then return end
-    tick = 0
-
-    uiTick += 1
-    if uiTick >= CFG.uiScanInterval then
-        uiTick = 0
-        scanAllGameCodeUI()
-        lblUI.Text = "UI кода: " .. uiStatusText
+-- ===== Background UI scanner (не блокирует кадры) =====
+task.spawn(function()
+    while true do
+        task.wait(CFG.uiScanWait)
+        if uiNeedsScan then
+            uiNeedsScan = false
+            scanGameCodeUI()
+            setText(lblUI, "UI кода: " .. uiStatusText)
+        else
+            -- проверяем, что кэш ещё жив
+            local alive = false
+            if cachedCodeSingle and cachedCodeSingle.Parent then
+                alive = true
+            elseif cachedCodeSlots then
+                alive = true
+                for _, o in ipairs(cachedCodeSlots) do
+                    if not o or not o.Parent then alive = false break end
+                end
+            end
+            if not alive and uiFound then
+                uiNeedsScan = true
+            end
+        end
     end
+end)
 
-    for i = 1, 4 do
-        local val = codePositions[i]
-        if val == nil and not uiFound then val = codePositionsManual[i] end
-        if val ~= nil then
-            posBoxes[i].Text = tostring(val)
-            if uiFound then
-                posBoxes[i].TextEditable = false
-                posBoxes[i].TextColor3 = Color3.fromRGB(120, 255, 160)
+-- ===== Main loop (лёгкий, без RenderStepped) =====
+task.spawn(function()
+    while true do
+        task.wait(CFG.loopWait)
+
+        if uiFound then
+            readCachedCodeUI()
+        end
+
+        -- Обновление полей позиций
+        for i = 1, 4 do
+            local val = codePositions[i]
+            if val == nil and not uiFound then val = codePositionsManual[i] end
+            if val ~= nil then
+                setText(posBoxes[i], tostring(val))
+                if uiFound then
+                    posBoxes[i].TextEditable = false
+                    posBoxes[i].TextColor3 = Color3.fromRGB(120, 255, 160)
+                else
+                    posBoxes[i].TextColor3 = Color3.fromRGB(100, 220, 255)
+                end
             else
-                posBoxes[i].TextColor3 = Color3.fromRGB(100, 220, 255)
+                if uiFound then
+                    setText(posBoxes[i], "")
+                    posBoxes[i].TextEditable = false
+                else
+                    posBoxes[i].TextEditable = true
+                end
             end
-        else
-            if uiFound then
-                posBoxes[i].Text = ""
-                posBoxes[i].TextEditable = false
+        end
+
+        if not vaultDoor or not vaultDoor.Parent then
+            vaultDoor = findVault()
+        end
+
+        local folder = getVaultPapersFolder()
+        if folder then
+            for _, child in folder:GetChildren() do
+                if child:IsA("BasePart") and not paperESP[child] then
+                    attachPaper(child)
+                end
+            end
+        end
+
+        local paperMask = lp:GetAttribute("VaultPapers") or 0
+        local vaultOpen = vaultDoor and (vaultDoor:GetAttribute("VaultOpen") == true)
+
+        if roundInitialized and lastPaperMask > 0 and paperMask == 0 and #paperESP == 0 then
+            resetRoundData()
+        end
+        lastPaperMask = paperMask
+        roundInitialized = true
+
+        -- Бумажки (кэшируем цифры, чтобы не читать каждый раз)
+        for part, data in paperESP do
+            if not part.Parent then
+                removePaper(part)
+                continue
+            end
+
+            local slot = data.cachedSlot
+            if not slot then
+                slot = getPaperSlot(part)
+                data.cachedSlot = slot
+                paperData[slot].part = part
+            end
+
+            if not data.cachedDigit then
+                local digit, texId = extractDigitInfo(part)
+                if texId then
+                    paperData[slot].texId = texId
+                    data.cachedTex = texId
+                end
+                if digit and not paperData[slot].manual then
+                    data.cachedDigit = digit
+                    paperData[slot].digit = digit
+                    if paperBoxes[slot] then setText(paperBoxes[slot], tostring(digit)) end
+                    needsRecalc = true
+                end
+            end
+
+            local dText = paperData[slot].digit and tostring(paperData[slot].digit) or "?"
+            local newText
+            if paperData[slot].texId and not paperData[slot].digit then
+                newText = string.format(" Paper #%d | введи цифру вручную", slot)
             else
-                posBoxes[i].TextEditable = true
+                newText = string.format(" Paper #%d | Цифра: %s", slot, dText)
+            end
+            if data.lastText ~= newText then
+                data.lastText = newText
+                data.lbl.Text = newText
+            end
+            if not data.bb.Enabled then
+                data.bb.Enabled = true
             end
         end
-    end
 
-    if not vaultDoor or not vaultDoor.Parent then
-        vaultDoor = findVault()
-    end
-
-    local folder = getVaultPapersFolder()
-    if folder then
-        for _, child in folder:GetChildren() do
-            if child:IsA("BasePart") and not paperESP[child] then
-                attachPaper(child)
+        -- Деньги
+        local cashTotal, cashLeft = 0, 0
+        for part, data in cashESP do
+            if not part.Parent then
+                removeCash(part)
+                continue
+            end
+            cashTotal += 1
+            if vaultOpen then cashLeft += 1 end
+            if data.lastText ~= "Cash" then
+                data.lastText = "Cash"
+                data.lbl.Text = "Cash"
+            end
+            if data.bb.Enabled ~= vaultOpen then
+                data.bb.Enabled = vaultOpen
             end
         end
-    end
 
-    local paperMask = lp:GetAttribute("VaultPapers") or 0
-    local vaultOpen = vaultDoor and (vaultDoor:GetAttribute("VaultOpen") == true)
-
-    if roundInitialized and lastPaperMask > 0 and paperMask == 0 and #paperESP == 0 then
-        resetRoundData()
-        scanAllGameCodeUI()
-    end
-    lastPaperMask = paperMask
-    roundInitialized = true
-
-    -- Papers
-    for part, data in paperESP do
-        if not part.Parent then
-            data.bb:Destroy()
-            paperESP[part] = nil
-            continue
-        end
-
-        local slot = getPaperSlot(part)
-        paperData[slot].part = part
-
-        local digit, texId, src = extractDigitInfo(part)
-        if texId then paperData[slot].texId = texId end
-        if digit and not paperData[slot].manual then
-            paperData[slot].digit = digit
-            if paperBoxes[slot] then paperBoxes[slot].Text = tostring(digit) end
-        elseif paperData[slot].manual and paperBoxes[slot] then
-            paperBoxes[slot].Text = tostring(paperData[slot].digit)
-        end
-
-        local dText = paperData[slot].digit and tostring(paperData[slot].digit) or "?"
-        if paperData[slot].texId and not paperData[slot].digit then
-            data.lbl.Text = string.format(" Paper #%d | введи цифру вручную", slot)
-        else
-            data.lbl.Text = string.format(" Paper #%d | Цифра: %s", slot, dText)
-        end
-        data.bb.Enabled = true
-    end
-
-    -- Cash
-    local cashTotal, cashLeft = 0, 0
-    for part, data in cashESP do
-        if not part.Parent then
-            data.bb:Destroy()
-            cashESP[part] = nil
-            continue
-        end
-        cashTotal += 1
-        if vaultOpen then cashLeft += 1 end
-        data.lbl.Text = "Cash"
-        data.bb.Enabled = vaultOpen
-    end
-
-    -- Vault
-    if vaultDoor then
-        if vaultOpen then
-            if cashLeft == 0 and cashTotal > 0 then
-                lblVault.Text = "Vault: OPEN — LOOTED"
-                lblVault.TextColor3 = Color3.fromRGB(255, 170, 60)
+        -- Статус бункера
+        if vaultDoor then
+            if vaultOpen then
+                if cashLeft == 0 and cashTotal > 0 then
+                    setText(lblVault, "Vault: OPEN — LOOTED")
+                    lblVault.TextColor3 = Color3.fromRGB(255, 170, 60)
+                else
+                    setText(lblVault, "Vault: OPEN")
+                    lblVault.TextColor3 = Color3.fromRGB(100, 230, 140)
+                end
             else
-                lblVault.Text = "Vault: OPEN"
-                lblVault.TextColor3 = Color3.fromRGB(100, 230, 140)
+                setText(lblVault, "Vault: LOCKED")
+                lblVault.TextColor3 = Color3.fromRGB(230, 100, 100)
             end
         else
-            lblVault.Text = "Vault: LOCKED"
-            lblVault.TextColor3 = Color3.fromRGB(230, 100, 100)
+            setText(lblVault, "Vault: поиск...")
+            lblVault.TextColor3 = Color3.fromRGB(180, 180, 180)
         end
-    else
-        lblVault.Text = "Vault: поиск..."
-        lblVault.TextColor3 = Color3.fromRGB(180, 180, 180)
-    end
 
-    if cashTotal > 0 then
-        if cashLeft == 0 then
-            lblCash.Text = string.format("Cash: всё забрали (%d)", cashTotal)
+        -- Статус денег
+        if cashTotal > 0 then
+            if cashLeft == 0 then
+                setText(lblCash, string.format("Cash: всё забрали (%d)", cashTotal))
+            else
+                setText(lblCash, string.format("Cash: %d / %d осталось", cashLeft, cashTotal))
+            end
         else
-            lblCash.Text = string.format("Cash: %d / %d осталось", cashLeft, cashTotal)
+            setText(lblCash, vaultOpen and "Cash: всё забрали" or "Cash: откроется с бункером")
         end
-    else
-        lblCash.Text = vaultOpen and "Cash: всё забрали" or "Cash: откроется с бункером"
-    end
 
-    -- Автопереключение
-    if autoSwitch and #combinations > 1 then
-        if os.clock() - lastAutoSwitch >= CFG.autoSwitchDelay then
-            lastAutoSwitch = os.clock()
-            combIndex = combIndex + 1
-            if combIndex > #combinations then combIndex = 1 end
-            combLabel.Text = combinations[combIndex]
-            counterLabel.Text = string.format("%d / %d", combIndex, #combinations)
+        -- Пересчёт только при изменениях
+        if needsRecalc then
+            needsRecalc = false
+            recalcCombinations()
+        end
+
+        -- Автопереключение
+        if autoSwitch and #combinations > 1 then
+            if os.clock() - lastAutoSwitch >= CFG.autoSwitchDelay then
+                lastAutoSwitch = os.clock()
+                cycleCombination(1)
+            end
         end
     end
-
-    recalcCombinations()
 end)
 
 recalcCombinations()
